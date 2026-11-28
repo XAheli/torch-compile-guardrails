@@ -107,14 +107,15 @@ def run_sync_tax(
     for burst_index in range(warmup_bursts + bursts):
         torch.cuda.synchronize()
         start = time.perf_counter()
-        if reads_each_step:
-            for _ in range(steps_per_burst):
-                last_score = float(score_function().item())
-        else:
-            sink = torch.zeros((), device=device)
-            for _ in range(steps_per_burst):
-                sink = sink + score_function()
-            torch.cuda.synchronize()
+        # Both modes enqueue the same device operations. Retaining the scores
+        # prevents their storage from being recycled before the final sync.
+        scores = []
+        for _ in range(steps_per_burst):
+            score = score_function()
+            scores.append(score)
+            if reads_each_step:
+                last_score = float(score.item())
+        if not reads_each_step:
             last_score = None
         torch.cuda.synchronize()
         if burst_index >= warmup_bursts:

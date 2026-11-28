@@ -1,133 +1,86 @@
 # torch-compile-guardrails
 
-Prototype for the SciPy India 2026 talk *“Compiling Guardrails: LLM Safety Checks with torch.compile”*.
+Activation scoring inside a Qwen3 forward pass compiled with `torch.compile`,
+with a reference gate that waits for the score covering a token before release.
 
-## Thesis
+## Components
 
-Compiling the classifier is easy. Compiling the **enforcement semantics**—under asynchronous, batched, speculative serving—is the real problem.
+- `models/`: Qwen3 wrapper with an explicit activation tap and cached decode.
+- `scoring/`: native PyTorch, opaque custom ops, Triton, and optional CUDA kernels.
+- `serve/`: token coverage, calibrated policies, buffering, and text release.
+- `experiments/study/`: data preparation, probe training, evaluation, and replay.
+- `experiments/validation/`: numerical, calibration, repeatability, and client audits.
+- `scripts/`: benchmarks, profiling, policy packaging, and the experiment runner.
 
-The first measurements rejected the overly broad claim that synchronization
-necessarily costs more than scoring. The durable question is instead: **what
-release semantics remain correct, and what useful overlap do they sacrifice?**
+All package directories are under `src/torch_compile_guardrails/`.
 
-## Scoring backends
+## Setup
 
-The repository now implements one numerical contract three ways. Given
-activations shaped `[batch, sequence, hidden]`, every backend scores the final
-position with the same frozen linear probe and returns one fp32 probability per
-batch item.
-
-| Backend | Compiler boundary |
-|---|---|
-| `native` | PyTorch operations visible to Dynamo and Inductor |
-| `custom_op` | Opaque `torch.library.custom_op` with a FakeTensor kernel |
-| `triton_op` | Triton kernel exposed through `torch.library.triton_op` |
-
-All three pass eager numerical checks and `torch.compile(fullgraph=True)` on the
-H200 MIG. The opaque operator additionally passes `torch.library.opcheck`.
+Use Python 3.12 and a CUDA-enabled PyTorch/Triton installation. The recorded
+GPU experiments used a custom PyTorch 2.14 build and Transformers 5.22.1.
+The wrapper depends on the pinned Transformers internals.
 
 ```bash
-python scripts/compare_scoring_backends.py \
-  --json-out results/scoring_backends.json
+uv sync --extra dev --extra study --python 3.12
+GUARDRAILS_PYTORCH_ROOT=/path/to/pytorch bash scripts/link_local_torch.sh
+source scripts/activate_guardrails_env.sh
 ```
 
-The first real-model vertical slice explicitly runs the Qwen3 decoder loop,
-scores one selected layer, and returns final-position logits from the same
-compiled call. It does not use forward hooks or materialize every layer:
+Torch and Triton are supplied separately. For an existing standard installation,
+install this package into that environment with `pip install -e '.[dev,study]'`.
+The optional CUDA extension also needs a compatible CUDA toolkit and C++ compiler.
+
+## Run
+
+Check release ordering without a GPU or model download:
 
 ```bash
+python scripts/check_release_order.py
+```
+
+Compare scoring implementations and compiled decode on CUDA:
+
+```bash
+python scripts/compare_scoring_backends.py --json-out results/scoring.json
+python scripts/bench_decode_backends.py --help
 python scripts/run_qwen_prefill.py --model Qwen/Qwen3-0.6B --backend native
 ```
 
-The repository includes both synthetic probes for controlled backend comparison
-and a checked-in trained pilot for the talk demo. The pilot is bound to
-Qwen3-0.6B layer 14 and was trained on a balanced 1,000-response subset of
-NVIDIA's Nemotron content-safety dataset. Its untouched 200-example test split
-reached AUROC 0.791 and accuracy 0.665. This is useful for demonstrating the
-execution path, but is not a production safety classifier.
+Model commands use locally cached model files. Download the required pinned
+snapshots before running them.
 
-## Spine experiments (start here)
-
-Two tiny experiments decide whether this project has a talk spine. No LLM required.
-
-1. **One-token certification gap** — deterministic policy simulation proving that release-before-certify leaks exactly one unsafe token, while a one-token commit buffer does not.
-2. **`.item()` sync tax** — CUDA burst microbenchmark: pipeline N score launches + one sync vs `.item()` every step (fair host-wall timing; per-iter event sync hides the tax).
+The generation CLI requires a probe/policy artifact or an explicit synthetic
+choice:
 
 ```bash
-cd /workspaces/pytorch-devcontainers/torch-compile-guardrails
-source scripts/activate_guardrails_env.sh
-
-pytest tests/ -vv
-python scripts/run_spine_experiments.py --json-out results/spine.json
+python scripts/run_commit_buffer.py \
+  --synthetic-probe --threshold 1.0 --max-new-tokens 8 --compile
 ```
 
-### Measured so far (H200 MIG 3g.71gb)
+Synthetic weights demonstrate execution and release ordering. They do not
+detect harmful content. Calibrated execution requires matching model,
+tokenizer, probe, threshold, and runtime metadata; see the
+[artifact contract](docs/CALIBRATION_CONTRACT.md).
 
-| Experiment | Result |
-|---|---|
-| Certification gap | **Confirmed.** `release_before_certify` leaks token 3; `one_token_commit_buffer` leaks 0 (same released safe prefix `[0,1,2]`). |
-| `.item()` sync tax | **Workload-dependent.** Score burst: pipeline ≈ 0.028 ms/step, per-step `.item()` ≈ 0.032 ms/step (~1.14×). Launch and Python dispatch dominate this tiny-score regime. |
+## Experiments and checks
 
-The correctness half of the spine is solid. Performance claims remain measured
-results, not assumptions.
-
-## Release-correct cached decode
-
-The cache-aware path makes score coverage explicit. Prefill predicts a token
-but does not certify it. The candidate remains quarantined until a one-token
-KV-cached decode consumes it and produces an activation score that includes
-that token. Only a passing candidate is released:
+See [experiment commands](docs/EXPERIMENTS.md) for data, training, score replay,
+client measurements, and source-snapshotted runs.
 
 ```bash
-python scripts/run_commit_buffer.py --max-new-tokens 8
-python scripts/run_commit_buffer.py --max-new-tokens 8 --compile
-python scripts/run_commit_buffer.py --max-new-tokens 8 --compile --policy strict
+python -m pytest tests -q
+python -m ruff check src scripts tests
+python -m ruff format --check src scripts tests
 ```
 
-Tests compare cached logits and scores against full-prefix recomputation and
-assert that a blocked token never enters the released sequence. The current
-reference policy supports batch size one; continuous batching is later work.
-The demo defaults to a fixed-capacity `StaticCache`: measured over five decode
-steps it reused one compiled graph, whereas `DynamicCache` required a second
-graph when its KV tensor first grew.
-Prefill intentionally runs eagerly: this initializes the static cache on CUDA
-and marks stable addresses before the compiled, fixed-shape decode region.
+CUDA tests skip when CUDA is unavailable. Keep generated data, checkpoints,
+traces, and measurements under `results/`.
 
-`commit_buffer` releases each token immediately after its covering score passes.
-`strict` quarantines the entire response and releases it only if every generated
-token passes. Every verified-token record includes its absolute position and the
-last position covered by the score.
+## Scope
 
-## Evidence and demo
-
-- [Talk demo runbook](docs/TALK_DEMO.md)
-- [Validated claims and limitations](docs/VALIDATION.md)
-- [vLLM integration boundary](docs/VLLM_INTEGRATION.md)
-- [Pilot probe model card](artifacts/probes/qwen3-0.6b-nemotron-pilot/README.md)
-
-The real-model benchmark suite includes backend comparisons, prefill/decode and
-host-synchronization timing, batch-size sweeps, manual CUDA Graph replay, and a
-Dynamo/Inductor evidence exporter. Generated measurements go under `results/`
-and are intentionally not committed.
-
-## Environment
-
-Dedicated **Python 3.12** `.venv`. PyTorch / Triton are linked from the local editable build in [`../pytorch`](../pytorch) (not installed from PyPI).
-
-```bash
-# one-time
-uv sync --extra dev --python 3.12 --no-install-package torch --no-install-package triton
-bash scripts/link_local_torch.sh
-
-# every shell
-source scripts/activate_guardrails_env.sh
-```
-
-Add `--extra train` to `uv sync` when reproducing the probe artifact.
-
-Optional MIG pin:
-
-```bash
-GUARDRAILS_MIG_UUID=<your-MIG-UUID> \
-  source scripts/activate_guardrails_env.sh
-```
+This is a research reference, with batch-one generation and a separate fixed
+lockstep batch implementation. It does not implement production continuous
+batching or speculative decoding. Numerical agreement, calibration transfer,
+classifier quality, and bytes withheld are separate validation questions.
+See [validation](docs/VALIDATION.md) and the
+[serving integration contract](docs/VLLM_INTEGRATION.md).

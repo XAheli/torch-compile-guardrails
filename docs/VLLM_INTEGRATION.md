@@ -1,23 +1,24 @@
-# vLLM integration boundary
+# Serving integration
 
-The repository does not claim a completed vLLM integration yet.
+The library provides a batch-one reference and a fixed lockstep batch reference.
+It does not provide a supported production vLLM integration.
 
-The local vLLM source checkout is at commit `5ecd8e9c70`, but its existing
-environment is internally inconsistent: its executable resolves Python 3.14
-while installed packages live under Python 3.10, and no usable Torch or vLLM
-extension is present.
+An engine adapter must carry these fields with every score:
 
-A custom logits processor is insufficient because it sees logits, not the
-selected decoder-layer activation. A correct integration needs all of:
+- Request ID and epoch.
+- Candidate token ID and generated position.
+- Position covered by the score and readiness state.
+- Score, validity and policy identity.
 
-1. An out-of-tree registered Qwen3 model that computes the probe score at the selected decoder layer.
-2. A typed model-runner output carrying `(request slot, token position, score)` alongside logits.
-3. Scheduler state that preserves this coverage mapping under continuous batching, slot reuse, preemption, and speculative decode.
-4. A serving release gate that quarantines text until the matching score is available.
-5. Tests for request reordering, cancellation, cache preemption, and a blocked token at every batch slot.
+Preserve the mapping through scheduling, cache preemption, slot reuse and stream
+serialization. Release bytes only after the relevant candidate is consumed and
+approved. A shared mutable model attribute is not a request-safe score channel.
 
-This is intentionally not implemented as a side-channel Python attribute: that
-would be unsafe under `torch.compile`, CUDA Graph replay, tensor parallelism,
-and multi-process workers. vLLM supports out-of-tree model registration through
-its plugin system, but the score still needs an explicit runner/scheduler
-contract before the integration can be called complete.
+Check interleaving, cancellation, disconnects, stale/duplicate scores, timeouts,
+EOS, final tokens and stop strings at the actual client boundary before load
+benchmarks. Speculative decoding additionally needs accepted-token mapping and
+cache/state rollback.
+
+Keep patched forks and unmodified official integrations distinct. Compare
+resources, offered load, completion/first-text latency and delivered content
+under the same supported configuration.
