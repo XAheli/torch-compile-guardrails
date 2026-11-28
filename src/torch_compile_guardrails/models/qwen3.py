@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import torch
@@ -23,6 +24,8 @@ class GuardedQwen3ForCausalLM(nn.Module):
         score_layer: int | None,
         scoring_backend: ScoringBackend | str = ScoringBackend.NATIVE,
         probe_path: str | Path | None = None,
+        score_module: nn.Module | None = None,
+        model_revision: str | None = None,
     ) -> None:
         super().__init__()
         layer_count = causal_lm.config.num_hidden_layers
@@ -30,13 +33,38 @@ class GuardedQwen3ForCausalLM(nn.Module):
             raise ValueError(f"score_layer must be in [0, {layer_count}), got {score_layer}")
         self.causal_lm = causal_lm
         self.score_layer = score_layer
-        self.scorer: SafetyScorer | None = None
+        config_revision = getattr(causal_lm.config, "_commit_hash", None)
+        if model_revision and config_revision and model_revision != config_revision:
+            raise ValueError("declared model revision differs from the model configuration")
+        self.model_revision = model_revision or config_revision
+        self.probe_metadata = None
+        self.probe_sha256 = None
+        self.probe_weights_sha256 = None
+        self.scorer_provenance = (
+            "disabled"
+            if score_layer is None
+            else ("external_unverified" if score_module is not None else "synthetic")
+        )
+        if score_module is not None and probe_path is not None:
+            raise ValueError("choose either score_module or probe_path")
+        if (
+            score_module is not None
+            and ScoringBackend(scoring_backend) is not ScoringBackend.NATIVE
+        ):
+            raise ValueError("score_module defines its own backend")
+        self.scorer: nn.Module | None = None
         if score_layer is not None:
-            self.scorer = SafetyScorer(causal_lm.config.hidden_size, backend=scoring_backend)
+            self.scorer = (
+                score_module
+                if score_module is not None
+                else SafetyScorer(causal_lm.config.hidden_size, backend=scoring_backend)
+            )
             model_parameter = next(causal_lm.parameters())
-            self.scorer.to(device=model_parameter.device, dtype=model_parameter.dtype)
+            # Keep the learned parameters in FP32: casting them to the backbone
+            # dtype here irreversibly rounds them before the scorer casts back.
+            self.scorer.to(device=model_parameter.device, dtype=torch.float32)
             if probe_path is not None:
-                weight, bias, _ = load_probe(
+                weight, bias, metadata = load_probe(
                     probe_path,
                     expected_hidden_size=causal_lm.config.hidden_size,
                     expected_layer=score_layer,
@@ -45,8 +73,17 @@ class GuardedQwen3ForCausalLM(nn.Module):
                 with torch.no_grad():
                     self.scorer.weight.copy_(weight)
                     self.scorer.bias.copy_(bias)
-        elif probe_path is not None:
-            raise ValueError("probe_path requires score_layer")
+                self.probe_metadata = metadata
+                self.probe_sha256 = hashlib.sha256(Path(probe_path).read_bytes()).hexdigest()
+                self.probe_weights_sha256 = hashlib.sha256(
+                    weight.float().contiguous().numpy().tobytes()
+                    + bias.float().contiguous().numpy().tobytes()
+                ).hexdigest()
+                self.scorer_provenance = (
+                    "artifact_v2" if metadata.format_version == 2 else "legacy_unverified"
+                )
+        elif probe_path is not None or score_module is not None:
+            raise ValueError("probe_path or score_module requires score_layer")
 
     def forward(
         self,

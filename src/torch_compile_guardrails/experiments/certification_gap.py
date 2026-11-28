@@ -1,20 +1,6 @@
-"""Deterministic one-token certification-gap experiment.
+"""Compare release-before-score, synchronous approval, and one-token buffering.
 
-Streaming decode produces a token and a GPU-side safety score each step.
-Release correctness requires the host to know the score *before* the token
-leaves the serving boundary.
-
-Three policies:
-
-* ``release_before_certify`` — emit immediately, certify later (naive async).
-  Leaks the first unsafe token: the one-token certification gap.
-* ``certify_before_release`` — host observes the score then emit (strict sync).
-  Correct, but forces a device-host sync every step.
-* ``one_token_commit_buffer`` — hold the latest token until the next step (or
-  EOS), then release it only if its score is safe. Correct with +1 token of
-  release latency; the GPU can advance while the prior token waits.
-
-The score sequence is fixed so the result is deterministic and unit-testable.
+Fixed synthetic scores expose whether a denied token crosses the release boundary.
 """
 
 from __future__ import annotations
