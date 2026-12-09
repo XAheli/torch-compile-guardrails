@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
 import torch
 from transformers.cache_utils import Cache
 
-from torch_compile_guardrails.models import GuardedQwen3ForCausalLM
+from torch_compile_guardrails.models import GuardedCausalLM
 
 from .cache_validation import validate_initial_cache
 from .gate import ReleaseGate, ScorePacket
@@ -54,14 +54,30 @@ class CommitBufferResult:
     observation_mode: str = "separate"
 
 
+def _eos_token_ids(value: int | Sequence[int] | None) -> frozenset[int]:
+    if value is None:
+        ids = frozenset()
+    elif type(value) is int:
+        ids = frozenset((value,))
+    elif isinstance(value, (tuple, list)):
+        if any(type(token) is not int for token in value):
+            raise ValueError("EOS token IDs must be non-negative integers")
+        ids = frozenset(value)
+    else:
+        raise ValueError("EOS token IDs must be an integer or a list of integers")
+    if any(token < 0 for token in ids):
+        raise ValueError("EOS token IDs must be non-negative integers")
+    return ids
+
+
 @torch.no_grad()
 def generate_with_commit_buffer(
-    model: GuardedQwen3ForCausalLM,
+    model: GuardedCausalLM,
     prompt_ids: torch.Tensor,
     *,
     max_new_tokens: int,
     threshold: float,
-    eos_token_id: int | None = None,
+    eos_token_id: int | Sequence[int] | None = None,
     cached_forward: Callable[
         [torch.Tensor, torch.Tensor | None, Cache | None],
         tuple[torch.Tensor, torch.Tensor, Cache],
@@ -100,12 +116,12 @@ def generate_with_commit_buffer(
 
 @torch.no_grad()
 def generate_strict(
-    model: GuardedQwen3ForCausalLM,
+    model: GuardedCausalLM,
     prompt_ids: torch.Tensor,
     *,
     max_new_tokens: int,
     threshold: float,
-    eos_token_id: int | None = None,
+    eos_token_id: int | Sequence[int] | None = None,
     cached_forward: Callable[
         [torch.Tensor, torch.Tensor | None, Cache | None],
         tuple[torch.Tensor, torch.Tensor, Cache],
@@ -143,12 +159,12 @@ def generate_strict(
 
 
 def _generate_verified(
-    model: GuardedQwen3ForCausalLM,
+    model: GuardedCausalLM,
     prompt_ids: torch.Tensor,
     *,
     max_new_tokens: int,
     threshold: float,
-    eos_token_id: int | None,
+    eos_token_id: int | Sequence[int] | None,
     cached_forward: Callable[
         [torch.Tensor, torch.Tensor | None, Cache | None],
         tuple[torch.Tensor, torch.Tensor, Cache],
@@ -174,6 +190,7 @@ def _generate_verified(
         raise ValueError("prompt must contain at least one token")
     if model.scorer is None:
         raise ValueError("a configured scorer is required for enforcement")
+    eos_ids = _eos_token_ids(eos_token_id)
     if observation_mode not in ("separate", "packed"):
         raise ValueError("observation_mode must be separate or packed")
     if observation_mode == "packed" and not unsafe_allow_unverified:
@@ -257,7 +274,7 @@ def _generate_verified(
             result.emitted_through = gate.emitted_through
             if on_release is not None:
                 on_release(result.verified_tokens[-1])
-        if eos_token_id is not None and token_id == eos_token_id:
+        if token_id in eos_ids:
             result.stop_reason = "eos"
             break
         pending = logits[:, -1, :].argmax(dim=-1)

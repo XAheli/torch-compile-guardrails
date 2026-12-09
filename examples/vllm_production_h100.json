@@ -1,0 +1,47 @@
+{
+  "purpose": "Frozen H100 all-allow serving comparison; input artifacts are external",
+  "model": "Qwen/Qwen3-8B",
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "checkpoint_sha256": "c6be18039602c3b05bc0b995e083e9fc1832e1cf217a2b4f67af8b483e23ab8a",
+  "score_layer": 20,
+  "head_backend": "native",
+  "policy_threshold": 0.7518286705017091,
+  "vllm_version": "0.34.0",
+  "torch_git": "08187d9e0fba026dc8217405802ab5381dc88d90",
+  "workload_sha256": "1eb772692d8161ff64b12ae23d94f18625d927659dcd177ba0c347f4829d9082",
+  "warmup_check_sha256": "4367a07cf46e63c19e4faaa0f784678929a50a9dea712f1e0e285e57ef578957",
+  "engine": {
+    "max_model_len": 16384,
+    "max_num_seqs": 64,
+    "max_num_batched_tokens": 2048,
+    "gpu_memory_utilization": 0.8,
+    "prefix_caching": false,
+    "chunked_prefill": true,
+    "engine_stats": true
+  },
+  "measurement": {
+    "conditions": ["stock", "patch", "strict"],
+    "offered_rates_per_second": [1, 4, 6, 8, 10, 12],
+    "sessions_per_condition": 5,
+    "seed_first_session": 20261201,
+    "condition_order": "seeded rotation with alternating reversal",
+    "arrival_window_seconds": 600,
+    "warmup_seconds": 120,
+    "all_allow": true,
+    "natural_eos": false,
+    "buffer_tokens": 1,
+    "client_keepalive_seconds": 4,
+    "server_keepalive_seconds": 5,
+    "client_timeout_seconds": 180,
+    "drain_timeout_seconds": 180
+  },
+  "example_slo": {
+    "first_text_short_ms": 500,
+    "first_text_long_ms": 2000,
+    "short_prompt_max_tokens": 2048,
+    "completion_per_released_token_ms": 50,
+    "minimum_met_offered_fraction": 0.95,
+    "maximum_nonpolicy_error_fraction": 0.001,
+    "maximum_pending_growth_per_second": 0.05
+  }
+}

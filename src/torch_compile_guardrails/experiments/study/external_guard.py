@@ -51,5 +51,5 @@ class StudyExternalGuard(nn.Module):
 
 
 def risk_probability(logits):
-    """Map Unsafe and Controversial to the response-risk event."""
+    """Sum Unsafe and Controversial probabilities; this is not argmax classification."""
     return torch.softmax(logits.float(), dim=-1)[..., 1:].sum(dim=-1)

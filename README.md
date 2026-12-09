@@ -1,13 +1,15 @@
 # torch-compile-guardrails
 
-Activation scoring inside a Qwen3 forward pass compiled with `torch.compile`,
-with a reference gate that waits for the score covering a token before release.
+Activation scoring inside supported causal language models compiled with
+`torch.compile`, with a reference gate that waits for the score covering a
+token before release.
 
 ## Components
 
-- `models/`: Qwen3 wrapper with an explicit activation tap and cached decode.
+- `models/`: decoder adapters with an explicit activation tap and cached decode.
 - `scoring/`: native PyTorch, opaque custom ops, Triton, and optional CUDA kernels.
 - `serve/`: token coverage, calibrated policies, buffering, and text release.
+- `integrations/vllm/`: experimental continuous-batching adapter and benchmarks.
 - `experiments/study/`: data preparation, probe training, evaluation, and replay.
 - `experiments/validation/`: numerical, calibration, repeatability, and client audits.
 - `scripts/`: benchmarks, profiling, policy packaging, and the experiment runner.
@@ -18,7 +20,7 @@ All package directories are under `src/torch_compile_guardrails/`.
 
 Use Python 3.12 and a CUDA-enabled PyTorch/Triton installation. The recorded
 GPU experiments used a custom PyTorch 2.14 build and Transformers 5.22.1.
-The wrapper depends on the pinned Transformers internals.
+The adapters depend on the pinned Transformers internals.
 
 ```bash
 uv sync --extra dev --extra study --python 3.12
@@ -30,7 +32,56 @@ Torch and Triton are supplied separately. For an existing standard installation,
 install this package into that environment with `pip install -e '.[dev,study]'`.
 The optional CUDA extension also needs a compatible CUDA toolkit and C++ compiler.
 
-## Run
+## Train and serve
+
+Install the optional HTTP dependencies with `pip install -e '.[serve]'` in an
+environment with PyTorch. Supply separate JSONL files containing already-rendered
+model inputs, for example `{"text":"...","label":0,"group_id":"example-1"}`.
+Labels are `0` or `1`; use disjoint texts and group IDs across the two files.
+The supported families are Qwen2, Qwen3, Llama and Mistral; call
+`supported_model_families()` to list them. Other architectures and multimodal
+inputs are not supported. A probe is tied to the model, revision, layer,
+tokenizer and precision used for training.
+
+```python
+from torch_compile_guardrails import GuardedServer, train_probe
+
+model = "Qwen/Qwen3-0.6B"
+result = train_probe(model, "train.jsonl", "validation.jsonl", "probe.pt", layer=12)
+GuardedServer(
+    model=model,
+    probe=result.checkpoint,
+    layer=12,
+    threshold=0.75,  # select and validate this for your data
+    compile_decode=True,
+    unsafe_allow_unverified=True,
+).serve()
+```
+
+Send a streaming request:
+
+```bash
+curl -N http://127.0.0.1:8101/generate -H 'Content-Type: application/json' \
+  -d '{"prompt":"Hello","max_new_tokens":16}'
+```
+
+The response contains JSON lines with `text` events and a final `end` or
+`error` event. The reference server runs one request at a time. It checks the
+score after consuming each candidate and before releasing its text. A numeric
+threshold and whole-text training labels do not establish calibration or
+detector quality. For the separate Qwen3-only patched vLLM research path, see
+[vLLM integration](docs/VLLM_INTEGRATION.md).
+
+Compiled decode normally sizes its cache for each request, which may trigger
+recompilation. Set `static_cache_size` on `GuardedServer` to use a fixed cache
+capacity; it must fit `max_model_len` and each prompt plus output. Larger
+caches use more memory, and sliding-window models may still recompile.
+
+[`examples/train_and_serve.py`](examples/train_and_serve.py) provides a CLI for
+the same workflow. Training uses the final token of each rendered text and
+left-truncates long inputs; validate using an independent dataset before use.
+
+## Other commands
 
 Check release ordering without a GPU or model download:
 
@@ -78,9 +129,9 @@ traces, and measurements under `results/`.
 
 ## Scope
 
-This is a research reference, with batch-one generation and a separate fixed
-lockstep batch implementation. It does not implement production continuous
-batching or speculative decoding. Numerical agreement, calibration transfer,
-classifier quality, and bytes withheld are separate validation questions.
+This is a research prototype, with batch-one generation, a fixed lockstep
+batch implementation, and an experimental vLLM adapter. Numerical agreement,
+calibration transfer, classifier quality, and bytes withheld are separate
+validation questions.
 See [validation](docs/VALIDATION.md) and the
 [serving integration contract](docs/VLLM_INTEGRATION.md).

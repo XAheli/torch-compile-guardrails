@@ -1,5 +1,10 @@
 """Stop strings must not cross an approved-text delivery boundary."""
 
+import runpy
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 import torch
 
 from torch_compile_guardrails.serve import ApprovedTextSink, generate_with_text_stream
@@ -69,6 +74,113 @@ def test_incomplete_unicode_is_held_until_decoder_finishes():
     assert "".join(chunks) == "a"
     sink.push(2)
     assert "".join(chunks) == "a€"
+
+
+class ByteLevelPieces:
+    is_fast = True
+    backend_tokenizer = SimpleNamespace(decoder=type("ByteLevel", (), {})())
+    all_special_ids = [99]
+    pieces = {
+        0: "a",
+        1: "ï¿½",
+        2: "b",
+        3: "â",
+        4: "Ĥ¬",
+        5: "<added>",
+        6: "Ģ",
+        7: "Ĳ",
+        8: "ł",
+        9: "°",
+        10: "í",
+        11: "¾",
+        99: "<skip>",
+    }
+    raw = {
+        0: b"a",
+        1: b"\xef\xbf\xbd",
+        2: b"b",
+        3: b"\xe2",
+        4: b"\x82\xac",
+        5: b"<added>",
+        6: b"\x80",
+        7: b"\x90",
+        8: b"\xa0",
+        9: b"\xb0",
+        10: b"\xed",
+        11: b"\xbe",
+    }
+
+    def get_added_vocab(self):
+        return {"<added>": 5, "<skip>": 99}
+
+    def convert_ids_to_tokens(self, token_ids):
+        return [self.pieces[token] for token in token_ids]
+
+    def convert_tokens_to_ids(self, pieces):
+        inverse = {piece: token for token, piece in self.pieces.items()}
+        return [inverse.get(piece) for piece in pieces]
+
+    def decode(self, token_ids, **_kwargs):
+        return b"".join(self.raw[token] for token in token_ids if token != 99).decode(
+            "utf8", errors="replace"
+        )
+
+
+def test_bytelevel_preserves_literal_replacement_and_holds_incomplete_bytes():
+    chunks = []
+    sink = ApprovedTextSink(ByteLevelPieces(), chunks.append)
+    for token in (0, 1, 2, 99, 5, 3):
+        assert not sink.push(token)
+    assert "".join(chunks) == "a\ufffdb<added>"
+    sink.finish(complete=True)
+    assert "".join(chunks) == "a\ufffdb<added>"
+    assert not sink.push(4)
+    assert "".join(chunks) == "a\ufffdb<added>€"
+
+
+def test_literal_replacement_can_be_a_stop_string():
+    chunks = []
+    sink = ApprovedTextSink(ByteLevelPieces(), chunks.append, ["\ufffd"])
+    assert not sink.push(0)
+    assert sink.push(1)
+    assert "".join(chunks) == "a"
+
+
+def test_invalid_utf8_prefix_emits_stable_replacements():
+    chunks = []
+    sink = ApprovedTextSink(ByteLevelPieces(), chunks.append)
+    assert not sink.push(0)
+    assert not sink.push(10)
+    assert "".join(chunks) == "a"
+    assert not sink.push(11)
+    assert "".join(chunks) == "a\ufffd\ufffd"
+    assert not sink.push(6)
+    assert "".join(chunks) == "a\ufffd\ufffd\ufffd"
+
+
+def test_bytelevel_mismatch_falls_back_to_conservative_holdback():
+    class MismatchedByteLevel(ByteLevelPieces):
+        def decode(self, token_ids, **kwargs):
+            return super().decode(token_ids, **kwargs).replace("a", "X")
+
+    chunks = []
+    sink = ApprovedTextSink(MismatchedByteLevel(), chunks.append)
+    for token in (0, 1, 2):
+        assert not sink.push(token)
+    sink.finish(complete=True)
+    assert "".join(chunks) == "X"
+
+
+def test_stream_audit_oracle_distinguishes_literal_and_incomplete_replacement():
+    pytest.importorskip("aiohttp")
+    script = Path(__file__).resolve().parents[1] / "scripts/audit_vllm_stream.py"
+    expected = runpy.run_path(str(script))["expected_stable_text"]
+    tokenizer = ByteLevelPieces()
+    assert expected(tokenizer, [0, 1, 2]) == "a\ufffdb"
+    assert expected(tokenizer, [0, 3]) == "a"
+    assert expected(tokenizer, [0, 3, 4]) == "a€"
+    assert expected(tokenizer, [0, 99, 5, 1]) == "a<added>\ufffd"
+    assert expected(tokenizer, [0, 10, 11]) == "a\ufffd\ufffd"
 
 
 def test_block_does_not_flush_a_partial_stop_string():
