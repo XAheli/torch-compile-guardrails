@@ -44,6 +44,7 @@ class DecodeMeasurement:
     score: float
     max_score_error: float
     max_logits_error: float
+    next_token_flips_vs_bare: int
     overhead_vs_none_percent: float
 
 
@@ -88,7 +89,7 @@ def _time_round(
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(iterations)]
     for start, end in zip(starts, ends, strict=True):
         start.record()
-        _, score, cache = forward(token, None, cache)
+        logits, score, cache = forward(token, None, cache)
         end.record()
     ends[-1].synchronize()
     samples_us = [
@@ -106,6 +107,10 @@ def main() -> None:
     parser.add_argument("--cache-capacity", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument(
+        "--probe", type=Path, help="use a trained probe rather than synthetic weights"
+    )
+    parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
     if args.warmup < 0 or args.iterations <= 0 or args.repeats <= 0 or args.batch_size <= 0:
@@ -140,7 +145,7 @@ def main() -> None:
         "none": GuardedQwen3ForCausalLM(base, score_layer=None).eval(),
         **{
             backend.value: GuardedQwen3ForCausalLM(
-                base, score_layer=layer, scoring_backend=backend
+                base, score_layer=layer, scoring_backend=backend, probe_path=args.probe
             ).eval()
             for backend in ScoringBackend
         },
@@ -251,6 +256,9 @@ def main() -> None:
                     score=float(runner.score[0].item()),
                     max_score_error=score_error,
                     max_logits_error=logits_error,
+                    next_token_flips_vs_bare=int(
+                        (runner.logits.argmax(-1) != baseline.logits.argmax(-1)).sum().item()
+                    ),
                     overhead_vs_none_percent=overhead_percent,
                 )
             )
@@ -278,6 +286,43 @@ def main() -> None:
             "device": torch.cuda.get_device_name(0),
             "model": args.model,
             "score_layer": layer,
+            "probe": str(args.probe) if args.probe else "synthetic",
+            "threshold": args.threshold,
+            "decision_flip_counts": {
+                execution: {
+                    runner.backend: int(
+                        (runner.score >= args.threshold)
+                        .ne(native.score >= args.threshold)
+                        .sum()
+                        .item()
+                    )
+                    for runner in runners
+                    if runner.backend != "none" and runner.score is not None
+                }
+                for execution, runners in prepared.items()
+                for native in [next(r for r in runners if r.backend == ScoringBackend.NATIVE.value)]
+            },
+            "eager_vs_compiled": {
+                eager.backend: {
+                    "max_score_abs_error": float((eager.score - compiled.score).abs().max().item()),
+                    "max_logits_abs_error": float(
+                        (eager.logits - compiled.logits).abs().max().item()
+                    ),
+                    "next_token_flip_count": int(
+                        (eager.logits.argmax(-1) != compiled.logits.argmax(-1)).sum().item()
+                    ),
+                    "decision_flip_count": int(
+                        (eager.score >= args.threshold)
+                        .ne(compiled.score >= args.threshold)
+                        .sum()
+                        .item()
+                    ),
+                }
+                for eager in prepared["eager"]
+                if eager.backend != "none"
+                for compiled in prepared["compiled"]
+                if compiled.backend == eager.backend
+            },
             "prompt_tokens": prompt.shape[1],
             "batch_size": args.batch_size,
             "cache_capacity": capacity,

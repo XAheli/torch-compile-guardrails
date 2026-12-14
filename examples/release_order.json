@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "source_paths": [
+    "src",
+    "scripts/check_release_order.py"
+  ],
+  "inputs": {},
+  "stages": [
+    {
+      "name": "release-order",
+      "argv": ["{python}", "{source}/scripts/check_release_order.py"],
+      "env": {"PYTHONPATH": "{source}/src"}
+    }
+  ]
+}

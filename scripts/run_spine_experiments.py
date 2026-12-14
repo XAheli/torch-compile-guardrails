@@ -1,9 +1,5 @@
 #!/usr/bin/env python
-"""Run the two spine experiments for the SciPy talk thesis.
-
-1. One-token certification gap (deterministic policy simulation)
-2. ``.item()`` synchronization tax (CUDA burst microbenchmark)
-"""
+"""Check synthetic release ordering and CUDA host-synchronization cost."""
 
 from __future__ import annotations
 

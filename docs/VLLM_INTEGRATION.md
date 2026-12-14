@@ -1,23 +1,82 @@
-# vLLM integration boundary
+# Experimental vLLM integration
 
-The repository does not claim a completed vLLM integration yet.
+The adapter uses vLLM 0.34.0, Qwen3, one GPU, and a trained FP32 MLP head.
+It returns scores through a patched engine and holds each generated token
+until its consumed-token score arrives. This is a research integration.
 
-The local vLLM source checkout is at commit `5ecd8e9c70`, but its existing
-environment is internally inconsistent: its executable resolves Python 3.14
-while installed packages live under Python 3.10, and no usable Torch or vLLM
-extension is present.
+## Setup
 
-A custom logits processor is insufficient because it sees logits, not the
-selected decoder-layer activation. A correct integration needs all of:
+Create a separate vLLM environment and an overlay; the installed wheel remains
+unchanged. Use the pinned model snapshot and checkpoint from your experiment.
 
-1. An out-of-tree registered Qwen3 model that computes the probe score at the selected decoder layer.
-2. A typed model-runner output carrying `(request slot, token position, score)` alongside logits.
-3. Scheduler state that preserves this coverage mapping under continuous batching, slot reuse, preemption, and speculative decode.
-4. A serving release gate that quarantines text until the matching score is available.
-5. Tests for request reordering, cancellation, cache preemption, and a blocked token at every batch slot.
+```bash
+uv venv --python 3.12 /tmp/vllm-env
+uv pip install --python /tmp/vllm-env/bin/python 'vllm==0.34.0'
+/tmp/vllm-env/bin/python scripts/create_vllm_overlay.py --output /tmp/vllm-guardrails
+export PYTHONPATH=/tmp/vllm-guardrails:$PWD/src
+export GUARDRAILS_VLLM=1 GUARDRAILS_OBSERVE=1 GUARDRAILS_SCORE_LAYER=20
+export GUARDRAILS_PROBE_PATH=/path/to/probe.pt
+export GUARDRAILS_PROBE_SHA256=CHECKPOINT_SHA256
+export GUARDRAILS_MODEL_ID=Qwen/Qwen3-8B GUARDRAILS_MODEL_REVISION=MODEL_COMMIT
+/tmp/vllm-env/bin/python -m torch_compile_guardrails.integrations.vllm.server \
+  --model /path/to/model/snapshot --mode strict
+```
 
-This is intentionally not implemented as a side-channel Python attribute: that
-would be unsafe under `torch.compile`, CUDA Graph replay, tensor parallelism,
-and multi-process workers. vLLM supports out-of-tree model registration through
-its plugin system, but the score still needs an explicit runner/scheduler
-contract before the integration can be called complete.
+## Streaming
+
+`/generate` accepts `prompt_token_ids`, `max_tokens`, `buffer_tokens`, and
+`natural_eos`; it streams JSON lines. `strict` applies the server's
+`--policy-threshold`. Client threshold changes and audit output require
+`--enable-test-controls`. All-allow requests require `--allow-all-override`;
+they validate score transport without enforcing the safety policy.
+
+The server requests one extra token to obtain the final candidate's score.
+It applies EOS and stop strings after approval and discards an unscored tail.
+Scores carry consumed token IDs and absolute positions; mismatches fail closed.
+Test injection and forced tokens require `--enable-test-controls`.
+For fast ByteLevel tokenizers, the text sink distinguishes literal replacement
+characters from incomplete UTF-8; other tokenizers use conservative holdback.
+
+## Modes and limitations
+
+The `immediate`, `consume`, `compute`, and `observe` modes isolate serving
+costs. Set `GUARDRAILS_VLLM=0` for `immediate` and `consume`; use `1` for the
+other modes. Set `GUARDRAILS_OBSERVE=0` for `compute` and `1` for `observe`
+and `strict`. `synthetic-linear` as the probe path selects an untrained linear
+head; `GUARDRAILS_HEAD_BACKEND` chooses `native`, `custom_op`, `triton_op`,
+`external_cuda`, or `strided_cuda`. CUDA extensions build before graph capture.
+The trained MLP uses the native backend and requires its model ID, revision,
+layer, and checkpoint hash to be specified.
+Set `GUARDRAILS_HEAD_EXECUTION=eager` to run the head outside the compiled model.
+`GUARDRAILS_PACKED_COPY=1` and `GUARDRAILS_SELECT_ROWS=1` enable experimental
+transfer and row-selection variants; validate them for each deployment.
+
+This adapter does not support distributed serving, microbatching, LoRA, or
+speculative decoding. Its score stream requires cumulative output. Prefix caching,
+preemption, disconnects, and tokenizer behavior require validation for the
+specific deployment. The stock vLLM API server does not apply this release gate.
+
+## Measurement
+
+The `scripts/*vllm*` tools build workloads, run load, audit the stream, and
+analyze results; use `--help` for each script. The load client requires
+`aiohttp`. Keep checkpoints, request logs, compiler traces, and benchmark
+results outside the repository. `examples/vllm_production_h100.json` records
+the H100 configuration; its model, checkpoint, and workload are separate.
+
+Use completed warmup requests covering the workload before measurement. Inspect
+errors and backlog alongside paired latency intervals. `TORCH_TRACE` source
+mappings alone do not show runtime execution; the constrained-buffer transport
+test is not a performance configuration.
+
+For a copied campaign with five sessions at each rate:
+
+```bash
+python scripts/analyze_vllm_campaign.py /path/to/campaign \
+  --candidate patch --candidate strict --expected-sessions 5 \
+  --expected-rates 1 4 6 8 10 12 --slo-sensitivity --resources --require-idle-at-start \
+  --block-seconds 60 --capacity --output /path/to/analysis
+```
+
+Set `--server-clock-offset-seconds` from a clock check between pods. The SLO
+budgets and backlog limit are examples, not deployment requirements.

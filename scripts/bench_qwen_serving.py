@@ -92,10 +92,16 @@ def main() -> None:
             torch.cuda.synchronize()
             compile_seconds = time.perf_counter() - compile_start
 
-        samples: dict[str, list[dict[str, float]]] = {"pipeline": [], "per_step_item": []}
+        samples: dict[str, list[dict[str, float]]] = {
+            "pipeline": [],
+            "per_step_item": [],
+            "token_only": [],
+            "token_and_score": [],
+        }
         modes = list(samples)
         for repeat in range(args.repeats):
-            for mode in modes[repeat % 2 :] + modes[: repeat % 2]:
+            shift = repeat % len(modes)
+            for mode in modes[shift:] + modes[:shift]:
                 cache = StaticCache(config=base.config, max_cache_len=capacity)
                 guarded.forward_with_cache(prompt, None, cache)
                 torch.cuda.synchronize()
@@ -105,9 +111,19 @@ def main() -> None:
                 gpu_start.record()
                 last_score = None
                 for _ in range(args.steps):
-                    _, score, cache = decode(token, None, cache)
+                    logits, score, cache = decode(token, None, cache)
                     if mode == "per_step_item":
                         last_score = float(score[0].item())
+                    elif mode == "token_only":
+                        next_token = logits[:, -1, :].argmax(dim=-1)
+                        _ = int(next_token[0].item())
+                    elif mode == "token_and_score":
+                        next_token = logits[:, -1, :].argmax(dim=-1)
+                        # The Qwen vocabulary IDs fit exactly in FP32. Transfer
+                        # both values together at the existing token boundary.
+                        packed = torch.stack((next_token.float(), score.float()), dim=-1).cpu()
+                        _ = int(packed[0, 0].item())
+                        last_score = float(packed[0, 1].item())
                 gpu_end.record()
                 gpu_end.synchronize()
                 wall_ms = (time.perf_counter() - wall_start) * 1000.0
@@ -134,6 +150,10 @@ def main() -> None:
         summary["per_step_item"]["median_wall_ms_per_step"]
         - summary["pipeline"]["median_wall_ms_per_step"]
     )
+    summary["score_with_existing_token_read_delta_ms_per_step"] = (
+        summary["token_and_score"]["median_wall_ms_per_step"]
+        - summary["token_only"]["median_wall_ms_per_step"]
+    )
 
     print(f"device: {torch.cuda.get_device_name(0)}")
     print(f"model/backend: {args.model} / {args.backend}")
@@ -148,6 +168,9 @@ def main() -> None:
             f"gpu={summary[mode]['median_gpu_ms_per_step']:.4f} ms/step"
         )
     print(f"per-step host-read delta: {summary['sync_delta_ms_per_step']:.4f} ms/step")
+    print(
+        f"score alongside token-read delta: {summary['score_with_existing_token_read_delta_ms_per_step']:.4f} ms/step"
+    )
 
     if args.json_out:
         payload = {

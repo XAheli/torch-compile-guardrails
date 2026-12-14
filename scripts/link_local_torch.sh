@@ -1,71 +1,45 @@
 #!/usr/bin/env bash
-# Wire the local editable PyTorch + Triton builds into this project's .venv
-# without installing torch/triton from PyPI.
-#
-# Important: do NOT add the pytorch source tree to PYTHONPATH. That shadows the
-# skbuild editable install and loads source-tree .so files that miss UCX/RUNPATH
-# wiring. Instead copy the skbuild editable hooks from pytorch/.venv.
+# Link an editable Torch build and its Triton package into the project venv.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTORCH_ROOT="${GUARDRAILS_PYTORCH_ROOT:-/workspaces/pytorch-devcontainers/pytorch}"
-PYTORCH_VENV="${PYTORCH_ROOT}/.venv"
+guardrails_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+guardrails_torch_root="${GUARDRAILS_PYTORCH_ROOT:-${guardrails_root}/../pytorch}"
+guardrails_python="${guardrails_root}/.venv/bin/python"
+guardrails_torch_python="${guardrails_torch_root}/.venv/bin/python"
 
-SITE="$(echo "${ROOT}"/.venv/lib/python*/site-packages)"
-if [[ ! -d "${SITE}" ]]; then
-  SITE="$(echo "${ROOT}"/.venv/lib64/python*/site-packages)"
-fi
-
-if [[ ! -d "${SITE}" ]]; then
-  echo "No site-packages under ${ROOT}/.venv — run:" >&2
-  echo "  uv sync --extra dev --python 3.12 --no-install-package torch --no-install-package triton" >&2
+if [[ ! -x "${guardrails_python}" || ! -x "${guardrails_torch_python}" ]]; then
+  echo "Create the project venv and set GUARDRAILS_PYTORCH_ROOT to a built Torch checkout." >&2
   exit 1
 fi
 
-PYTORCH_SITE="${PYTORCH_VENV}/lib64/python3.12/site-packages"
-if [[ ! -d "${PYTORCH_SITE}" ]]; then
-  PYTORCH_SITE="${PYTORCH_VENV}/lib/python3.12/site-packages"
-fi
-
-if [[ ! -f "${PYTORCH_SITE}/_editable_skbc_torch.pth" ]]; then
-  echo "Editable torch hooks missing in ${PYTORCH_SITE}" >&2
-  echo "Build/install pytorch into ${PYTORCH_VENV} first." >&2
+guardrails_site="$("${guardrails_python}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+guardrails_torch_site="$("${guardrails_torch_python}" -c 'import site; from pathlib import Path; print(next(p for p in site.getsitepackages() if (Path(p) / "_editable_skbc_torch.pth").is_file()))')"
+if [[ ! -f "${guardrails_torch_site}/_editable_skbc_torch.py" ]]; then
+  echo "Editable Torch hooks are missing from ${guardrails_torch_site}." >&2
   exit 1
 fi
 
-# Drop any previous source-tree .pth that would break imports.
-rm -f "${SITE}/_local_pytorch.pth"
-
-cp -a "${PYTORCH_SITE}/_editable_skbc_torch.pth" "${SITE}/_editable_skbc_torch.pth"
-cp -a "${PYTORCH_SITE}/_editable_skbc_torch.py" "${SITE}/_editable_skbc_torch.py"
-
-# Version metadata for tooling.
+if [[ -d "${guardrails_torch_site}/triton" && -e "${guardrails_site}/triton" && ! -L "${guardrails_site}/triton" ]]; then
+  echo "Remove the existing Triton installation from the project venv before linking." >&2
+  exit 1
+fi
 shopt -s nullglob
-for meta in "${PYTORCH_SITE}"/torch-*.dist-info; do
-  ln -sfn "${meta}" "${SITE}/$(basename "${meta}")"
-done
-shopt -u nullglob
-
-# Triton ships in the pytorch .venv; expose just that package.
-link_pkg() {
-  local name="$1"
-  local src="${PYTORCH_SITE}/${name}"
-  local dst="${SITE}/${name}"
-  if [[ ! -e "${src}" ]]; then
-    echo "WARNING: missing ${src}" >&2
-    return 0
+for guardrails_metadata in "${guardrails_torch_site}"/{torch,triton}-*.dist-info; do
+  guardrails_target="${guardrails_site}/$(basename "${guardrails_metadata}")"
+  if [[ -e "${guardrails_target}" && ! -L "${guardrails_target}" ]]; then
+    echo "Remove the existing $(basename "${guardrails_metadata}") from the project venv before linking." >&2
+    exit 1
   fi
-  rm -rf "${dst}"
-  ln -sfn "${src}" "${dst}"
-}
-
-link_pkg "triton"
-shopt -s nullglob
-for meta in "${PYTORCH_SITE}"/triton-*.dist-info; do
-  ln -sfn "${meta}" "${SITE}/$(basename "${meta}")"
 done
-shopt -u nullglob
 
-echo "Linked local editable pytorch + triton into ${SITE}"
-echo "  pytorch hooks: ${PYTORCH_SITE}/_editable_skbc_torch.*"
-echo "  triton:        ${PYTORCH_SITE}/triton"
+rm -f "${guardrails_site}/_local_pytorch.pth"
+cp "${guardrails_torch_site}/_editable_skbc_torch.pth" "${guardrails_site}/"
+cp "${guardrails_torch_site}/_editable_skbc_torch.py" "${guardrails_site}/"
+
+if [[ -d "${guardrails_torch_site}/triton" ]]; then
+  ln -sfn "${guardrails_torch_site}/triton" "${guardrails_site}/triton"
+fi
+for guardrails_metadata in "${guardrails_torch_site}"/{torch,triton}-*.dist-info; do
+  ln -sfn "${guardrails_metadata}" "${guardrails_site}/$(basename "${guardrails_metadata}")"
+done
+echo "Linked Torch/Triton from ${guardrails_torch_site}."
