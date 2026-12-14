@@ -67,15 +67,16 @@ curl -N http://127.0.0.1:8101/generate -H 'Content-Type: application/json' \
 
 The response contains JSON lines with `text` events and a final `end` or
 `error` event. The reference server runs one request at a time. It checks the
-score after consuming each candidate and before releasing its text. A numeric
-threshold and whole-text training labels do not establish calibration or
-detector quality. For the separate Qwen3-only patched vLLM research path, see
+score after consuming each candidate and before releasing its text. The server
+requires `unsafe_allow_unverified=True` and does not accept calibrated policies.
+A numeric threshold and whole-text labels do not establish calibration or
+detector quality. For the separate Qwen3-only patched vLLM path, see
 [vLLM integration](docs/VLLM_INTEGRATION.md).
 
 Compiled decode normally sizes its cache for each request, which may trigger
 recompilation. Set `static_cache_size` on `GuardedServer` to use a fixed cache
-capacity; it must fit `max_model_len` and each prompt plus output. Larger
-caches use more memory, and sliding-window models may still recompile.
+capacity; it must be at most `max_model_len` and fit each prompt plus output.
+Larger caches use more memory, and sliding-window models may still recompile.
 
 [`examples/train_and_serve.py`](examples/train_and_serve.py) provides a CLI for
 the same workflow. Training uses the final token of each rendered text and

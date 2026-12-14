@@ -1,8 +1,9 @@
 # Probe and calibration contract
 
-The reference generators require a `CalibratedPolicy`. Research code can opt
-into `unsafe_allow_unverified=True`; the result records unverified provenance.
-Raw gates and coordinators do not validate the detector's training or labels.
+The reference generators require a `CalibratedPolicy` unless research code opts
+into `unsafe_allow_unverified=True`. The batch-one `GuardedServer` only supports
+the unverified path; it does not accept a calibrated policy. Raw gates and
+coordinators do not validate the detector's training or labels.
 
 ## Probe
 
