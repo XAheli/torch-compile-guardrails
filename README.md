@@ -11,7 +11,7 @@
 [How It Works](#how-it-works) ·
 [Quickstart](#quickstart) ·
 [Kernel Boundaries](#compiler-kernel-boundaries) ·
-[Measured Results](#key-measured-results-h100) ·
+[Measured Results](#key-measured-results) ·
 [Supported Models](#supported-models--capabilities) ·
 [Docs](#documentation)
 
@@ -167,9 +167,9 @@ python scripts/run_qwen_prefill.py --model Qwen/Qwen3-0.6B --backend native
 
 ---
 
-## Key Measured Results (H100)
+## Key Measured Results
 
-Measurements below summarize research runs on a single NVIDIA H100 80 GB using Qwen3-8B (Layer 20 FP32 MLP) with a research-patched vLLM 0.34.0 engine and JSON-lines frontend under synthetic traffic:
+Measurements below summarize runs on NVIDIA H100 80 GB using Qwen3-8B (Layer 20 FP32 MLP) with a research-patched vLLM 0.34.0 engine and JSON-lines frontend under synthetic traffic:
 
 | Study | Measurement | Result | Scope / Qualification |
 |---|---|---|---|
@@ -185,7 +185,7 @@ Measurements below summarize research runs on a single NVIDIA H100 80 GB using Q
 
 | Surface | Supported Models | Status & Notes |
 |---|---|---|
-| **Reference Train & Serve API (`GuardedServer`)** | `Qwen2`, `Qwen3`, `Llama`, `Mistral` (`supported_model_families()`) | Batch-1 JSON-lines HTTP streaming; H100 smoke-tested on all 4 families (`614` CPU tests pass). Note: Mistral's sliding cache can trigger a second compiled decode graph. |
+| **Reference Train & Serve API (`GuardedServer`)** | `Qwen2`, `Qwen3`, `Llama`, `Mistral` (`supported_model_families()`) | Batch-1 JSON-lines HTTP streaming; smoke-tested on all 4 families (`614` CPU tests pass). Note: Mistral's sliding cache can trigger a second compiled decode graph. |
 | **Experimental vLLM Integration** | `Qwen3` (`integrations/vllm/`) | Continuous batching via non-invasive overlay; see [vLLM integration](docs/VLLM_INTEGRATION.md). |
 | **Cross-Modal Capture Fixtures** | Text LLMs, `SmolVLM` (image+text), `ViT` (image), `Whisper` (audio) | Separate fixed-input `fullgraph=True` graph-capture study (`6/6` passed with synthetic scorers; capture-only, not multimodal serving). |
 
